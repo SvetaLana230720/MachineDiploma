@@ -1,0 +1,2 @@
+# MachineDiploma
+Diploma!
