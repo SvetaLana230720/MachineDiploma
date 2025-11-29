@@ -1,0 +1,9 @@
+camera_index: 0
+capture_interval_s: 30
+device_id: b6b1036f-d34f-44ae-a62a-53bcdb3975d5
+device_token: 74360710f87524c1cd3ceca7133968e7
+friendly_name: null
+gateway_url: http://localhost:8001
+hw_uid: '0xe41fd54f1aaa'
+last_pair_code: DEVTEST
+pair_code: DEVTEST

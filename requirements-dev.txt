@@ -1,0 +1,5 @@
+-r requirements.txt
+-r edge/requirements.txt
+-r gateway/requirements.txt
+-r bot/requirements.txt
+pytest

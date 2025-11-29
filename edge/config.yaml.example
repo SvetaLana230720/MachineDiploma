@@ -1,0 +1,13 @@
+gateway_url: "http://localhost:8000"
+# Pair code issued by gateway/bot (можно оставить в файле, чтобы агент мог переподключиться при сбросе токена).
+pair_code: "ABC123"
+# last_pair_code хранит последний удачно использованный код (агент ставит сам).
+last_pair_code:
+device_token:
+device_id:
+capture_interval_s: 30
+camera_index: 0
+# Optional hardware UID override; defaults to NIC MAC-derived value.
+hw_uid:
+# Optional friendly name for device
+friendly_name:
