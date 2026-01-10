@@ -7,7 +7,7 @@ import base64
 import re
 
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, List
 
 import cv2
 import requests
@@ -23,6 +23,8 @@ CRNN_PATH = next(iter(Path("weights").glob("crnn*.onnx")), None)
 
 log = logging.getLogger("edge.agent")
 
+# OCR ROI canonical size (как в Colab)
+ROI_H, ROI_W = 64, 256
 
 # ---------------------------- CONFIG ----------------------------
 
@@ -171,7 +173,6 @@ def yolo_get_roi_and_digits(frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional
     if boxes is None or len(boxes) == 0:
         return frame_bgr, None
 
-    # Соберём numpy
     try:
         xyxy = boxes.xyxy.cpu().numpy()
         conf = boxes.conf.cpu().numpy()
@@ -179,7 +180,6 @@ def yolo_get_roi_and_digits(frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional
     except Exception:
         return frame_bgr, None
 
-    # Эвристика: если классов мало и боксов мало — это "окно"
     unique_cls = set(cls.tolist())
     looks_like_window_detector = (len(unique_cls) <= 2) and (len(xyxy) <= 3)
 
@@ -187,7 +187,6 @@ def yolo_get_roi_and_digits(frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional
         best_i = int(np.argmax(conf))
         x0, y0, x1, y1 = xyxy[best_i].astype(int).tolist()
 
-        # небольшой padding вокруг окна
         pad_x = int(0.08 * (x1 - x0))
         pad_y = int(0.12 * (y1 - y0))
         x0, y0, x1, y1 = _clip_box(x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y, W, H)
@@ -196,9 +195,8 @@ def yolo_get_roi_and_digits(frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional
         log.info("YOLO ROI conf=%.2f x=%d:%d y=%d:%d", float(conf[best_i]), x0, x1, y0, y1)
         return crop, None
 
-    # Иначе считаем, что это детектор цифр (классы 0..9)
+    # digit-detector mode (classes 0..9)
     try:
-        # сортировка по центру X
         centers_x = (xyxy[:, 0] + xyxy[:, 2]) / 2.0
         order = np.argsort(centers_x)
 
@@ -210,7 +208,6 @@ def yolo_get_roi_and_digits(frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional
         except ValueError:
             digits_value = None
 
-        # ROI = объединение всех digit-боксов
         x0 = int(np.min(xyxy[order, 0]))
         y0 = int(np.min(xyxy[order, 1]))
         x1 = int(np.max(xyxy[order, 2]))
@@ -228,7 +225,7 @@ def yolo_get_roi_and_digits(frame_bgr: np.ndarray) -> Tuple[np.ndarray, Optional
         return frame_bgr, None
 
 
-# ---------------------------- EASYOCR ----------------------------
+# ---------------------------- EASYOCR (ROBUST) ----------------------------
 
 def load_ocr():
     global OCR_READER
@@ -251,7 +248,122 @@ def load_ocr():
     return OCR_READER
 
 
+def _resize_keep_aspect_gray(img_gray: np.ndarray, target_h=ROI_H, target_w=ROI_W) -> np.ndarray:
+    h, w = img_gray.shape[:2]
+    scale = min(target_w / max(w, 1), target_h / max(h, 1))
+    nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+    resized = cv2.resize(img_gray, (nw, nh), interpolation=cv2.INTER_CUBIC)
+
+    canvas = np.zeros((target_h, target_w), dtype=np.uint8)
+    y0 = (target_h - nh) // 2
+    x0 = (target_w - nw) // 2
+    canvas[y0:y0 + nh, x0:x0 + nw] = resized
+    return canvas
+
+
+def preprocess_variants_for_ocr(roi_bgr: np.ndarray) -> Dict[str, np.ndarray]:
+    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    base = _resize_keep_aspect_gray(gray)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(base)
+
+    blur = cv2.GaussianBlur(base, (0, 0), 1.0)
+    sharp = cv2.addWeighted(base, 1.6, blur, -0.6, 0)
+
+    _, otsu = cv2.threshold(base, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    adap = cv2.adaptiveThreshold(
+        base, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, 31, 7
+    )
+
+    kernel = np.ones((2, 2), np.uint8)
+    morph = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, kernel, iterations=1)
+
+    return {
+        "base": base,
+        "clahe": clahe,
+        "sharp": sharp,
+        "otsu": otsu,
+        "adaptive": adap,
+        "morph": morph,
+    }
+
+
+def best_6_digits_from_text(digits: str) -> Optional[str]:
+    if len(digits) == 6:
+        return digits
+    if len(digits) < 6:
+        return None
+
+    cands = [digits[i:i + 6] for i in range(0, len(digits) - 5)]
+
+    def score(s: str):
+        leading_zeros = len(s) - len(s.lstrip("0"))
+        return (leading_zeros, -int(s) if s.isdigit() else 0)
+
+    cands.sort(key=score, reverse=True)
+    return cands[0] if cands else None
+
+
+def ocr_split_6_on_morph(reader, roi_bgr: np.ndarray, decoder: str = "beamsearch") -> Tuple[Optional[str], float, float, List[str], List[float]]:
+    """
+    Самый устойчивый режим:
+      morph -> срез верха -> 6 сегментов -> OCR по одной цифре
+    """
+    variants = preprocess_variants_for_ocr(roi_bgr)
+    img = variants["morph"]
+
+    # убрать верхние 20% (надписи/блики)
+    h, w = img.shape[:2]
+    img = img[int(0.2 * h):, :]
+
+    h, w = img.shape[:2]
+    step = w // 6
+
+    per_digit: List[str] = []
+    per_conf: List[float] = []
+
+    for i in range(6):
+        x1 = i * step
+        x2 = (i + 1) * step if i < 5 else w
+        d = img[:, x1:x2]
+        d = cv2.copyMakeBorder(d, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0)
+
+        out = reader.readtext(
+            d,
+            allowlist="0123456789",
+            detail=1,
+            paragraph=False,
+            decoder=decoder,
+        )
+
+        if not out:
+            per_digit.append("?")
+            per_conf.append(0.0)
+            continue
+
+        best = max(out, key=lambda r: r[2])
+        txt = re.sub(r"\D+", "", best[1] or "")
+        per_digit.append(txt[0] if txt else "?")
+        per_conf.append(float(best[2]))
+
+    pred = "".join(per_digit)
+    mean_conf = float(np.mean(per_conf)) if per_conf else 0.0
+    min_conf = float(np.min(per_conf)) if per_conf else 0.0
+
+    # доверяем split только если все цифры уверенные
+    if "?" in pred or min_conf < 0.45:
+        return None, mean_conf, min_conf, per_digit, per_conf
+
+    return pred, mean_conf, min_conf, per_digit, per_conf
+
+
 def run_easyocr(crop_bgr: np.ndarray) -> Optional[str]:
+    """
+    1) Пробуем самый устойчивый режим (split6 по morph) с фильтром уверенности
+    2) Если не получилось — fallback: несколько препроцессингов + выбор лучшего 6-значного окна
+    """
     reader = load_ocr()
     if reader is None:
         return None
@@ -259,42 +371,66 @@ def run_easyocr(crop_bgr: np.ndarray) -> Optional[str]:
     if crop_bgr is None or crop_bgr.size == 0:
         return None
 
+    # 1) split6
     try:
-        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    except Exception:
-        gray = crop_bgr
-
-    # мягкая нормализация контраста
-    try:
-        gray = cv2.equalizeHist(gray)
-    except Exception:
-        pass
-
-    # иногда помогает увеличить в 2 раза
-    try:
-        gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-    except Exception:
-        pass
-
-    try:
-        texts = reader.readtext(
-            gray,
-            detail=0,
-            allowlist="0123456789",
-            paragraph=False,
-        )
+        pred, mean_c, min_c, per_digit, per_conf = ocr_split_6_on_morph(reader, crop_bgr, decoder="beamsearch")
+        if pred:
+            log.info(
+                "EasyOCR split6: pred='%s' mean=%.3f min=%.3f per=%s",
+                pred, mean_c, min_c, list(zip(per_digit, [round(x, 3) for x in per_conf]))
+            )
+            return pred
     except Exception as exc:
-        log.warning("EasyOCR failed: %s", exc)
-        return None
+        log.warning("EasyOCR split6 failed: %s", exc)
 
-    if not texts:
-        return None
+    # 2) vote fallback
+    try:
+        variants = preprocess_variants_for_ocr(crop_bgr)
+    except Exception:
+        try:
+            variants = {"base": cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)}
+        except Exception:
+            variants = {"base": crop_bgr}
 
-    joined = "".join(texts)
-    digits = re.sub(r"\D+", "", joined)
-    if not digits:
-        return None
-    return digits
+    best = None
+    best_score = -1.0
+
+    for name, img_gray in variants.items():
+        try:
+            out = reader.readtext(
+                img_gray,
+                detail=1,
+                allowlist="0123456789",
+                paragraph=False,
+                decoder="beamsearch",
+            )
+        except Exception:
+            continue
+
+        if not out:
+            continue
+
+        out_sorted = sorted(out, key=lambda r: np.mean([p[0] for p in r[0]]))
+        text_join = "".join([r[1] for r in out_sorted])
+        conf_mean = float(np.mean([r[2] for r in out_sorted])) if out_sorted else 0.0
+
+        digits = re.sub(r"\D+", "", text_join)
+        six = best_6_digits_from_text(digits)
+        if not six:
+            continue
+
+        leading_zeros = len(six) - len(six.lstrip("0"))
+        score = conf_mean * (1.0 + 0.20 * leading_zeros)
+
+        if score > best_score:
+            best_score = score
+            best = six
+
+    if best:
+        log.info("EasyOCR vote: pred='%s' score=%.3f", best, best_score)
+        return best
+
+    return None
 
 
 # ---------------------------- CRNN (optional fallback) ----------------------------
@@ -319,7 +455,6 @@ def load_crnn() -> Optional[Any]:
 
 
 def decode_crnn_logits(logits: np.ndarray) -> Optional[str]:
-    # logits shape [1, seq, classes] or [seq, classes]
     if logits.ndim == 3:
         logits = logits[0]
     blank = logits.shape[1] - 1
@@ -349,10 +484,9 @@ def run_crnn(crop: np.ndarray) -> Optional[float]:
     target_h = 64
     target_w = 256
 
-    # читаем shape из onnx, если фиксированный
     try:
         inp_meta = sess.get_inputs()[0]
-        shape = inp_meta.shape  # [1,1,H,W] или [None,1,H,W]
+        shape = inp_meta.shape
         if len(shape) >= 4:
             if isinstance(shape[2], int):
                 target_h = shape[2]
@@ -364,7 +498,6 @@ def run_crnn(crop: np.ndarray) -> Optional[float]:
     if h <= 0 or w <= 0:
         return None
 
-    # строгий resize в target_w/target_h (без авто-паддинга)
     try:
         resized = cv2.resize(gray, (target_w, target_h), interpolation=cv2.INTER_AREA)
     except Exception as exc:
@@ -373,7 +506,7 @@ def run_crnn(crop: np.ndarray) -> Optional[float]:
 
     x = resized.astype(np.float32) / 255.0
     x = (x - 0.5) / 0.5
-    inp = x[None, None, :, :]  # [1,1,H,W]
+    inp = x[None, None, :, :]
 
     try:
         input_name = sess.get_inputs()[0].name
@@ -394,14 +527,32 @@ def run_crnn(crop: np.ndarray) -> Optional[float]:
     return None
 
 
+# ---------------------------- VISUAL OVERLAY ----------------------------
+
+def overlay_result(frame_bgr: np.ndarray, pred_text: str) -> np.ndarray:
+    vis = frame_bgr.copy()
+    cv2.putText(
+        vis,
+        f"pred: {pred_text}",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (0, 255, 0),
+        2,
+        cv2.LINE_AA,
+    )
+    return vis
+
+
 # ---------------------------- PIPELINE ----------------------------
 
-def run_inference(frame: Any) -> float:
+def run_inference(frame: Any) -> Tuple[float, str]:
     if getattr(frame, "ndim", 0) < 3 or frame.shape[0] < 10 or frame.shape[1] < 10:
         try:
-            return float(frame.mean())
+            v = float(frame.mean())
         except Exception:
-            return 0.0
+            v = 0.0
+        return v, "N/A"
 
     crop_for_text, digits_value = yolo_get_roi_and_digits(frame)
 
@@ -410,20 +561,30 @@ def run_inference(frame: Any) -> float:
     if ocr_text:
         log.info("EasyOCR text: '%s'", ocr_text)
         try:
-            return float(ocr_text)
+            return float(ocr_text), ocr_text
         except ValueError:
             pass
 
-    # 2) CRNN fallback (если оставляешь)
+    # 2) CRNN fallback
     crnn_value = run_crnn(crop_for_text)
     if crnn_value is not None:
-        return crnn_value
+        # возвращаем и текст, чтобы на snapshot было видно
+        try:
+            text = str(int(crnn_value)) if float(crnn_value).is_integer() else str(crnn_value)
+        except Exception:
+            text = str(crnn_value)
+        return float(crnn_value), text
 
     # 3) если YOLO был digit-detector и собрал строку
     if digits_value is not None:
-        return digits_value
+        try:
+            text = str(int(digits_value)) if float(digits_value).is_integer() else str(digits_value)
+        except Exception:
+            text = str(digits_value)
+        return float(digits_value), text
 
-    return float(frame.mean())
+    v = float(frame.mean())
+    return v, "N/A"
 
 
 # ---------------------------- GATEWAY API ----------------------------
@@ -546,11 +707,14 @@ def main() -> int:
 
         frame = capture_frame(cfg.camera_index)
         if frame is not None:
-            value = run_inference(frame)
+            value, text = run_inference(frame)
+            frame_vis = overlay_result(frame, text)
+
             try:
                 send_reading(cfg, value)
                 if cmd.get("snapshot_request"):
-                    send_snapshot(cfg, frame, value)
+                    # отправляем картинку уже с наложенным pred
+                    send_snapshot(cfg, frame_vis, value)
             except RuntimeError as exc:
                 if str(exc) == "TOKEN_INVALID":
                     log.warning("Token invalid; will re-pair next loop")
